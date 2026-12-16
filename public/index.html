@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Pip Talk</title>
+  <meta name="description" content="Pip the parrot helps children practise speaking English with a happy, bouncy voice.">
+  <meta name="theme-color" content="#FFF8F1">
+  <meta name="color-scheme" content="light">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Pip Talk">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='54' r='40' fill='%235AB4FF'/%3E%3Ccircle cx='38' cy='46' r='9' fill='white'/%3E%3Ccircle cx='62' cy='46' r='9' fill='white'/%3E%3Ccircle cx='39' cy='47' r='5' fill='%231F2340'/%3E%3Ccircle cx='61' cy='47' r='5' fill='%231F2340'/%3E%3Cpath d='M43 58 Q50 53 57 58 L50 70 Z' fill='%23FFB547'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@600;700;800;900&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="backdrop" aria-hidden="true"><i class="blob b1"></i><i class="blob b2"></i><i class="blob b3"></i></div>
+  <header class="topbar">
+    <a class="brand" href="#home" aria-label="Pip Talk home"><span class="brand-mark" id="brandMark"></span><span class="brand-name">Pip Talk</span></a>
+    <div class="top-right">
+      <span class="chip streak" id="streakChip" hidden>🔥 <b id="streakCount">0</b></span>
+      <a class="chip stars" href="#stickers" aria-label="Stars and stickers">⭐ <b id="starCount">0</b></a>
+      <a class="icon-btn" href="#grownups" aria-label="Grown-ups corner" title="Grown-ups corner">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Zm8.6-2.3 1.7 1.3-2 3.4-2-.8a7.8 7.8 0 0 1-1.9 1.1l-.3 2.1h-4l-.3-2.1a7.8 7.8 0 0 1-1.9-1.1l-2 .8-2-3.4 1.7-1.3a7.8 7.8 0 0 1 0-2.4L1.7 9.5l2-3.4 2 .8A7.8 7.8 0 0 1 7.6 5.8L7.9 3.7h4l.3 2.1c.7.3 1.3.6 1.9 1.1l2-.8 2 3.4-1.7 1.3a7.8 7.8 0 0 1 0 2.4Z" transform="translate(1 0)"/></svg>
+      </a>
+    </div>
+  </header>
+  <main id="app" tabindex="-1"></main>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="confetti" class="confetti" aria-hidden="true"></div>
+  <noscript><p class="noscript">Pip Talk needs JavaScript. Please turn it on in your browser.</p></noscript>
+  <script src="content.js"></script>
+  <script src="voice.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
