@@ -4,7 +4,7 @@
 // structured facts (the target sentence, what the recogniser heard, voice measurements), so the
 // endpoint cannot be used as an open chatbot, and the child-safety rules live on the server.
 //
-// Secrets / variables (Workers > piptalk > Settings > Variables and Secrets, runtime section):
+// Secrets / variables (Workers > kiwi-english-coach > Settings > Variables and Secrets, runtime section):
 //   DEEPRELAY_API_KEY  (secret, required)   DEEPRELAY_MODEL (optional)   DEEPRELAY_BASE (optional)
 const DEFAULT_MODEL = "deepseek-v4.1-flash";
 const MAX_OUT = 3000;                              // reasoning models spend part of this on thinking

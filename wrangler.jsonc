@@ -1,6 +1,6 @@
 {
-  // The name must match the Worker's name in the Cloudflare dashboard (Workers & Pages > piptalk).
-  "name": "piptalk",
+  // The name must match the Worker's name in the Cloudflare dashboard (Workers & Pages > kiwi-english-coach).
+  "name": "kiwi-english-coach",
   "main": "src/worker.js",
   "compatibility_date": "2026-11-01",
   // Keep variables and secrets set in the dashboard (DEEPRELAY_API_KEY) when this config is deployed.

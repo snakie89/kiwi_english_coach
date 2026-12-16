@@ -42,9 +42,9 @@ The page cannot send its own prompts. `POST /api/coach` accepts only two tasks (
 
 ## Deploy (Cloudflare Workers)
 
-1. Workers & Pages → Create → Import a repository → this repo. Worker name: `piptalk` (must match `wrangler.jsonc`). Build command: none. Deploy command: `npx wrangler deploy`.
+1. Workers & Pages → Create → Import a repository → this repo. Worker name: `kiwi-english-coach` (must match `wrangler.jsonc`). Build command: none. Deploy command: `npx wrangler deploy`.
 2. Worker → Settings → Variables and Secrets (runtime, **not** Build): add secret `DEEPRELAY_API_KEY`. Optional: `DEEPRELAY_MODEL` (default `deepseek-v4.1-flash`), `DEEPRELAY_BASE`.
-3. Check: `https://piptalk.<your-subdomain>.workers.dev/api/coach` should return `{"ok":true}`.
+3. Check: `https://kiwi-english-coach.<your-subdomain>.workers.dev/api/coach` should return `{"ok":true}`.
 
 ## Develop and test
 
