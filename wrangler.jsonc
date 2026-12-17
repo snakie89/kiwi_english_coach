@@ -5,6 +5,8 @@
   "compatibility_date": "2026-11-01",
   // Keep variables and secrets set in the dashboard (DEEPRELAY_API_KEY) when this config is deployed.
   "keep_vars": true,
+  // Workers AI: natural text-to-speech for Pip's voice (POST /api/tts). No extra API key is needed.
+  "ai": { "binding": "AI" },
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",

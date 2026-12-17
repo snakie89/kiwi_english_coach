@@ -116,6 +116,67 @@
     return out;
   }
 
+  /* ---------- long reading (a paragraph or a story) ---------- */
+  /* Adds pauses, flat stretches, voice fading and reading time to analyse(). */
+  function analyseReading(frames, passage) {
+    const m = analyse(frames);
+    const out = Object.assign({}, m, { pauses: [], longPauses: 0, readSec: 0, flatShare: 0, fadeDb: 0, sentences: 1, commas: 0 });
+    const txt = String(passage || "");
+    out.sentences = (txt.match(/[.!?]+["”’)]*(\s|$)/g) || []).length || 1;
+    out.commas = (txt.match(/[,;:—–]/g) || []).length;
+    if (frames.length < 5 || !m.gate) return out;
+    const speech = frames.map(f => f.rms > m.gate);
+    const first = speech.indexOf(true), last = speech.lastIndexOf(true);
+    if (first < 0) return out;
+    out.readSec = frames[last].t - frames[first].t;
+    let quietFrom = null;
+    for (let i = first; i <= last; i++) {
+      if (!speech[i]) { if (quietFrom == null) quietFrom = frames[i].t; continue; }
+      if (quietFrom != null) { const dur = frames[i].t - quietFrom; if (dur >= 0.35) out.pauses.push({ t: quietFrom, dur }); quietFrom = null; }
+    }
+    out.longPauses = out.pauses.filter(p => p.dur >= 1.5).length;
+    // flat stretches: 2.5 s windows of the voiced pitch line whose range is under 2.5 semitones
+    const c = m.contour;
+    if (c.length >= 6) {
+      let flat = 0, total = 0;
+      for (let w = c[0].t; w < c[c.length - 1].t; w += 2.5) {
+        const pts = c.filter(p => p.t >= w && p.t < w + 2.5).map(p => p.st);
+        if (pts.length < 6) continue;
+        total++; if (percentile(pts, 0.9) - percentile(pts, 0.1) < 2.5) flat++;
+      }
+      out.flatShare = total ? flat / total : 0;
+    }
+    // fading: loudness in the first third vs the last third of the reading
+    const sp = frames.slice(first, last + 1).filter(f => f.rms > m.gate), t0 = frames[first].t, span = Math.max(out.readSec, 0.01);
+    const a = sp.filter(f => f.t < t0 + span / 3).map(f => db(f.rms)), b = sp.filter(f => f.t > t0 + span * 2 / 3).map(f => db(f.rms));
+    if (a.length >= 5 && b.length >= 5) out.fadeDb = median(a) - median(b);
+    return out;
+  }
+  /* r: analyseReading(); al: alignWords(passage, heard); opt: {level 1-3}. Heuristic teaching scores, not reading norms. */
+  const PACE = { 1: [20, 80], 2: [40, 120], 3: [60, 150] };
+  function scoreReading(r, al, opt) {
+    opt = opt || {};
+    let lastHit = -1; al.matched.forEach((x, i) => { if (x) lastHit = i; });
+    const total = al.target.length, correct = al.matched.filter(Boolean).length;
+    const coverage = total ? (lastHit + 1) / total : 0, accuracy = correct / Math.max(1, lastHit + 1);
+    const wcpm = r.readSec >= 2 ? Math.round(correct / (r.readSec / 60)) : 0;
+    const band = PACE[opt.level] || PACE[2];
+    const pace = !wcpm ? "unknown" : wcpm < band[0] ? "slow" : wcpm > band[1] ? "fast" : "steady";
+    const expected = Math.max(0, r.sentences - 1) + r.commas * 0.5, n = r.pauses.length;
+    const phrasing = !r.readSec ? "unknown" : n > expected * 2 + 3 ? "choppy" : (r.sentences > 2 && n < (r.sentences - 1) * 0.4) ? "rushing" : "smooth";
+    const smooth = clamp01(1 - Math.abs(n - expected) / (expected + 4) - r.longPauses * 0.08);
+    const sparkle = r.ok ? 0.6 * clamp01((r.rangeSt - 2) / 6) + 0.25 * (1 - r.flatShare) + 0.15 * clamp01((r.dynDb - 5) / 10) : 0;
+    const volume = clamp01((r.levelDb + 45) / 15), strongEnd = r.fadeDb < 4;
+    const overall = 0.45 * accuracy + 0.25 * sparkle + 0.2 * smooth + 0.1 * (strongEnd ? 1 : 0.4);
+    let stars = overall >= 0.78 ? 3 : overall >= 0.5 ? 2 : 1;
+    if (coverage < 0.6) stars = Math.min(stars, 1);
+    if (!correct && !r.ok) stars = 0;
+    const seen = new Set(), missed = [];
+    al.target.forEach((w, i) => { if (!al.matched[i] && i <= lastHit && w.length >= 3 && !seen.has(w)) { seen.add(w); missed.push(w); } });
+    return { accuracy, coverage, correct, total, wcpm, pace, phrasing, smooth, sparkle, volume, strongEnd, overall, stars,
+      extra: Math.max(0, al.heardCount - correct), missed, lastHit };
+  }
+
   /* ---------- words ---------- */
   const NUM = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
   const SAME = [["to", "too", "two"], ["for", "four"], ["there", "their", "theyre"], ["i", "eye"], ["see", "sea"], ["right", "write"], ["hi", "high"], ["no", "know"], ["by", "bye", "buy"],
@@ -145,13 +206,16 @@
   /* -> {matched: [bool per target word], score 0-1, heardCount, missed: [target words]} */
   function alignWords(target, heard) {
     const T = words(target), H = words(heard);
-    const dp = Array.from({ length: T.length + 1 }, () => new Array(H.length + 1).fill(0));
-    for (let i = 1; i <= T.length; i++) for (let j = 1; j <= H.length; j++)
-      dp[i][j] = similar(T[i - 1], H[j - 1]) ? dp[i - 1][j - 1] + 1 : Math.max(dp[i - 1][j], dp[i][j - 1]);
-    const matched = new Array(T.length).fill(false);
-    for (let i = T.length, j = H.length; i > 0 && j > 0;) {
-      if (similar(T[i - 1], H[j - 1]) && dp[i][j] === dp[i - 1][j - 1] + 1) { matched[i - 1] = true; i--; j--; }
-      else if (dp[i - 1][j] >= dp[i][j - 1]) i--; else j--;
+    // LCS on suffixes, then walk forwards so each heard word takes the EARLIEST fitting target word.
+    // (Walking backwards would pin a partial reading's last word, e.g. "the", to the passage's last "the".)
+    const nT = T.length, nH = H.length, sim = T.map(t => H.map(h => similar(t, h)));
+    const dp = Array.from({ length: nT + 1 }, () => new Int32Array(nH + 1));
+    for (let i = nT - 1; i >= 0; i--) for (let j = nH - 1; j >= 0; j--)
+      dp[i][j] = sim[i][j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    const matched = new Array(nT).fill(false);
+    for (let i = 0, j = 0; i < nT && j < nH;) {
+      if (sim[i][j] && dp[i][j] === dp[i + 1][j + 1] + 1) { matched[i] = true; i++; j++; }
+      else if (dp[i][j + 1] >= dp[i + 1][j]) j++; else i++;
     }
     const hits = matched.filter(Boolean).length;
     return { target: T, matched, score: T.length ? hits / T.length : 0, heardCount: H.length, missed: T.filter((w, i) => !matched[i]) };
@@ -211,7 +275,7 @@
     };
   }
 
-  const api = { detectPitch, analyseFrame, analyse, alignWords, bestAlign, score, words, percentile, median, rms };
+  const api = { detectPitch, analyseFrame, analyse, analyseReading, scoreReading, alignWords, bestAlign, score, words, percentile, median, rms };
   root.PipVoice = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

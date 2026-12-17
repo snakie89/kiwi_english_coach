@@ -21,8 +21,9 @@ const fb = { task: "feedback", age: "7-9", item: { text: "Do you like milk?", ki
 let n = 0; const ok = async (name, fn) => { await fn(); n++; console.log("ok -", name); };
 
 await ok("GET reports configured", async () => {
-  assert.deepStrictEqual(await (await worker.fetch(new Request(H + "/api/coach"), env)).json(), { ok: true });
-  assert.deepStrictEqual(await (await worker.fetch(new Request(H + "/api/coach"), {})).json(), { ok: false });
+  assert.deepStrictEqual(await (await worker.fetch(new Request(H + "/api/coach"), env)).json(), { ok: true, tts: false });
+  assert.deepStrictEqual(await (await worker.fetch(new Request(H + "/api/coach"), {})).json(), { ok: false, tts: false });
+  assert.deepStrictEqual(await (await worker.fetch(new Request(H + "/api/coach"), Object.assign({ AI: {} }, env))).json(), { ok: true, tts: true });
 });
 await ok("feedback: server-built prompt, JSON parsed, reasoning stripped", async () => {
   upstream = reply('<think>hmm</think>MY FINAL ANSWER: {"cheer":"Every word was clear!","tip":"Slide your voice up on milk!","challenge":"Ask your teddy!"}');
@@ -72,6 +73,39 @@ await ok("rate limit after 20 calls a minute", async () => {
   upstream = reply('{"cheer":"a","tip":"b","challenge":"c"}');
   let last; for (let i = 0; i < 21; i++) last = await post(fb, {}, "9.9.9.9");
   assert.strictEqual(last.status, 429);
+});
+await ok("reading feedback: prompt and four fields", async () => {
+  upstream = reply('{"cheer":"You read the whole story!","words":"Practise “three”: tongue between your teeth.","voice":"Take a breath at each full stop.","challenge":"Read it like a news reporter!"}');
+  const j = await (await post({ task: "reading", age: "10-12", title: "The Secret Map", words: 119, coveragePct: 100, accuracyPct: 91, missed: ["three", "crooked"], wcpm: 88, pace: "steady", pauses: 7, longPauses: 1, sentences: 11, phrasing: "choppy", rangeSt: 4.2, flatPct: 40, sparklePct: 52, strongEnd: false, stars: 2 }, {}, "3.3.3.3")).json();
+  assert.strictEqual(j.data.voice, "Take a breath at each full stop.");
+  const msg = lastBody.messages[1].content;
+  assert(msg.includes("not caught: three, crooked") && msg.includes("phrasing: choppy") && msg.includes("got quieter"));
+  assert(lastBody.messages[0].content.includes("Vietnamese"));
+});
+const mp3 = new Uint8Array(400).fill(0xFF);
+const ttsPost = (body, e, headers = {}) => worker.fetch(new Request(H + "/api/tts", { method: "POST", headers: Object.assign({ origin: H, "cf-connecting-ip": "4.4.4.4" }, headers), body: JSON.stringify(body) }), e);
+await ok("tts: stream output returned as audio, emoji stripped, speaker passed", async () => {
+  let seen = null;
+  const e = { AI: { run: async (model, input) => { seen = { model, input }; return new Response(mp3).body; } } };
+  const r = await ttsPost({ text: "Great job! 🌟 You did it!" }, e);
+  assert.strictEqual(r.status, 200); assert.strictEqual(r.headers.get("content-type"), "audio/mpeg");
+  assert.strictEqual((await r.arrayBuffer()).byteLength, 400);
+  assert.strictEqual(seen.model, "@cf/deepgram/aura-1"); assert.strictEqual(seen.input.speaker, "luna"); assert(!seen.input.text.includes("🌟"));
+});
+await ok("tts: falls back to MeloTTS (base64 output) when the main model fails", async () => {
+  const calls = [];
+  const e = { AI: { run: async (model, input) => { calls.push(model); if (/aura/.test(model)) throw new Error("no"); return { audio: Buffer.from(mp3).toString("base64") }; } } };
+  const r = await ttsPost({ text: "Hello there" }, e);
+  assert.strictEqual(r.status, 200); assert.deepStrictEqual(calls, ["@cf/deepgram/aura-1", "@cf/myshell-ai/melotts"]);
+});
+await ok("tts: validation and errors", async () => {
+  const e = { AI: { run: async () => { throw new Error("down"); } } };
+  assert.strictEqual((await ttsPost({ text: "hi" }, e)).status, 502);
+  assert.strictEqual((await ttsPost({ text: "" }, e)).status, 400);
+  assert.strictEqual((await ttsPost({ text: "x".repeat(700) }, e)).status, 400);
+  assert.strictEqual((await ttsPost({ text: "hi" }, e, { origin: "https://evil.example" })).status, 403);
+  assert.strictEqual((await ttsPost({ text: "hi" }, {})).status, 503);
+  assert.strictEqual((await worker.fetch(new Request(H + "/api/tts"), e)).status, 405);
 });
 await ok("static files fall through to assets", async () => {
   assert.strictEqual(await (await worker.fetch(new Request(H + "/"), env)).text(), "static");

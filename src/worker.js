@@ -6,10 +6,16 @@
 //
 // Secrets / variables (Workers > kiwi-english-coach > Settings > Variables and Secrets, runtime section):
 //   DEEPRELAY_API_KEY  (secret, required)   DEEPRELAY_MODEL (optional)   DEEPRELAY_BASE (optional)
+//   TTS_MODEL (optional, default below)     TTS_SPEAKER (optional, default below)
+// Natural voice: POST /api/tts uses the Workers AI binding "AI" (see wrangler.jsonc). Repeated sentences
+// are served from the Cloudflare cache, so each lesson sentence is generated only once.
 const DEFAULT_MODEL = "deepseek-v4.1-flash";
 const MAX_OUT = 3000;                              // reasoning models spend part of this on thinking
 const WINDOW_MS = 60_000, MAX_PER_WINDOW = 20;     // per visitor, per Worker instance (best effort)
-const hits = new Map();
+const hits = new Map(), ttsHits = new Map();
+const TTS_MODEL = "@cf/deepgram/aura-1", TTS_SPEAKER = "luna";   // friendly, natural English voice
+const TTS_FALLBACK = "@cf/myshell-ai/melotts";
+const TTS_MAX_CHARS = 600, TTS_PER_WINDOW = 60;
 
 const json = (o, status = 200) => new Response(JSON.stringify(o), {
   status, headers: { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" }
@@ -56,6 +62,36 @@ Answer with ONLY this JSON, no other text:
 {"reply": "react warmly and specifically to what the child said, max 2 short sentences", "better": "", "question": "one short, easy follow-up question about the topic"}
 Rules for "better": only when the child's sentence has a clear grammar or word slip, write the full corrected sentence they could say, keeping their meaning (no grammar terms, no explanation). If the sentence was fine, very short, or looks garbled by the recogniser, use "".
 If the child has not said anything yet, set "reply" to a fun one-line hello and ask the first question.`;
+}
+
+function readingPrompt(age) {
+  return `${PIP(age)}
+
+TASK: give feedback after the child read a whole paragraph or story aloud.
+You CANNOT hear the child. You get the passage title, what share of it they read, and measurements from the app:
+- words read clearly (% of the part they read) and words the speech recogniser did not catch. Recognisers often mishear children, so a word that was not caught MIGHT be unclear, skipped or simply misheard: say "let's practise", never "you said it wrong";
+- reading speed in words per minute and a pace label for this age (slow / steady / fast);
+- pauses: how many, how many long ones (hesitations), and how many sentences the text has. Good readers pause at full stops and commas; "choppy" = stopping after many words, "rushing" = no breaths at full stops;
+- expression: pitch range in semitones and the share of 2.5-second stretches that were flat (robot-like); and whether the voice got quieter towards the end.
+Many learners speak Vietnamese at home. Sounds that are often tricky: final consonants (cat, bed, six), "th" (the, three), "s/sh", "r/l", groups like "str" or "spl", and word stress. Only mention one of these when a word that was not caught contains it, and give a simple mouth or tongue hint a child can try (for example "put your tongue between your teeth for th").
+
+Answer with ONLY this JSON, no other text:
+{"cheer": "one specific praise from the facts, max 16 words", "words": "one tip about 1-2 words that were not caught, max 25 words (or a tip to keep words crisp if all were caught)", "voice": "one tip about expression or pauses, max 22 words", "challenge": "a playful mini-mission for the next reading, max 14 words"}`;
+}
+
+function readingMessage(b) {
+  const lines = [
+    `Passage: "${clip(b.title, 60)}" (${num(b.words, 0, 400)} words)`,
+    ...(b.coveragePct == null || num(b.coveragePct, 0, 100) == null ? ["Words: not checked (no speech recognition on this device). Comment only on the voice and do not mention words."] : [
+      `Read: ${num(b.coveragePct, 0, 100)}% of the passage`,
+      `Words read clearly: ${num(b.accuracyPct, 0, 100)}% of the part they read${Array.isArray(b.missed) && b.missed.length ? "; not caught: " + b.missed.slice(0, 10).map(w => clip(w, 20)).join(", ") : ""}`,
+      `Speed: ${num(b.wcpm, 0, 400)} words per minute (${pick(b.pace, ["slow", "steady", "fast", "unknown"], "unknown")} for this age)`]),
+    `Pauses: ${num(b.pauses, 0, 200)} (${num(b.longPauses, 0, 100)} long); the text has ${num(b.sentences, 0, 60)} sentences; phrasing: ${pick(b.phrasing, ["smooth", "choppy", "rushing", "unknown"], "unknown")}`,
+    `Expression: pitch range ${num(b.rangeSt, 0, 30, 1)} semitones; flat stretches ${num(b.flatPct, 0, 100)}%; expression score ${num(b.sparklePct, 0, 100)}/100`,
+    `Voice at the end: ${b.strongEnd ? "stayed strong" : "got quieter"}`,
+    `Stars: ${num(b.stars, 0, 3)}/3`
+  ];
+  return lines.join("\n");
 }
 
 function feedbackMessage(b) {
@@ -133,6 +169,10 @@ async function onPost(request, env) {
       if (!b.item || !clip(b.item.text, 160)) return json({ error: "bad_request" }, 400);
       res = await callModel(env, feedbackPrompt(age), [{ role: "user", content: feedbackMessage(b) }], 0.6);
       keys = ["cheer", "tip", "challenge"];
+    } else if (b.task === "reading") {
+      if (!clip(b.title, 60)) return json({ error: "bad_request" }, 400);
+      res = await callModel(env, readingPrompt(age), [{ role: "user", content: readingMessage(b) }], 0.6);
+      keys = ["cheer", "words", "voice", "challenge"];
     } else if (b.task === "chat") {
       res = await callModel(env, chatPrompt(age, clip(b.topic, 40) || "anything fun"), chatMessages(b), 0.7);
       keys = ["reply", "better", "question"];
@@ -147,11 +187,66 @@ async function onPost(request, env) {
   return json({ data });
 }
 
+/* ---------- natural voice (Workers AI text-to-speech) ---------- */
+async function audioBytes(out) {
+  if (!out) return null;
+  if (out instanceof Response) return new Uint8Array(await out.arrayBuffer());
+  if (typeof ReadableStream !== "undefined" && out instanceof ReadableStream) return new Uint8Array(await new Response(out).arrayBuffer());
+  if (out instanceof ArrayBuffer) return new Uint8Array(out);
+  if (ArrayBuffer.isView(out)) return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+  if (typeof out.audio === "string") return Uint8Array.from(atob(out.audio), c => c.charCodeAt(0));
+  return null;
+}
+function audioType(b) {
+  if (b.length > 4 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46) return "audio/wav";
+  if (b.length > 4 && b[0] === 0x4F && b[1] === 0x67 && b[2] === 0x67 && b[3] === 0x53) return "audio/ogg";
+  return "audio/mpeg";
+}
+async function sha256(text) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(d)).map(x => x.toString(16).padStart(2, "0")).join("");
+}
+async function synth(env, model, speaker, text) {
+  const input = /melotts/i.test(model) ? { prompt: text, lang: "en" } : { text, speaker };
+  const bytes = await audioBytes(await env.AI.run(model, input));
+  return bytes && bytes.length > 200 ? bytes : null;
+}
+async function onTTS(request, env, ctx) {
+  if (!env.AI) return json({ error: "not_configured" }, 503);
+  const origin = request.headers.get("origin"), host = new URL(request.url).origin;
+  if (origin && origin !== host) return json({ error: "forbidden" }, 403);
+  let b; try { b = JSON.parse(await request.text()); } catch (e) { return json({ error: "bad_request" }, 400); }
+  const text = clip(b && b.text, TTS_MAX_CHARS + 1).replace(/[\u{1F000}-\u{1FFFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, "").trim();
+  if (!text || text.length > TTS_MAX_CHARS) return json({ error: "bad_request" }, 400);
+  const model = env.TTS_MODEL || TTS_MODEL, speaker = env.TTS_SPEAKER || TTS_SPEAKER;
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const key = new Request("https://tts.cache/" + await sha256(model + "|" + speaker + "|" + text));
+  if (cache) { const hit = await cache.match(key); if (hit) return hit; }
+
+  const ip = request.headers.get("cf-connecting-ip") || "anon", now = Date.now();
+  const arr = (ttsHits.get(ip) || []).filter(t => now - t < WINDOW_MS);
+  if (arr.length >= TTS_PER_WINDOW) return json({ error: "rate_limited" }, 429);
+  arr.push(now); ttsHits.set(ip, arr);
+  if (ttsHits.size > 5000) ttsHits.clear();
+
+  let bytes = null;
+  try { bytes = await synth(env, model, speaker, text); } catch (e) { bytes = null; }
+  if (!bytes && model !== TTS_FALLBACK) { try { bytes = await synth(env, TTS_FALLBACK, speaker, text); } catch (e) { bytes = null; } }
+  if (!bytes) return json({ error: "upstream" }, 502);
+  const resp = new Response(bytes, { headers: { "content-type": audioType(bytes), "cache-control": "public, max-age=2592000", "x-content-type-options": "nosniff" } });
+  if (cache) { const put = cache.put(key, resp.clone()); if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put; }
+  return resp;
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const { pathname } = new URL(request.url);
+    if (pathname === "/api/tts") {
+      if (request.method === "POST") return onTTS(request, env, ctx);
+      return json({ error: "method_not_allowed" }, 405);
+    }
     if (pathname === "/api/coach") {
-      if (request.method === "GET") return json({ ok: !!env.DEEPRELAY_API_KEY });
+      if (request.method === "GET") return json({ ok: !!env.DEEPRELAY_API_KEY, tts: !!env.AI });
       if (request.method === "POST") return onPost(request, env);
       return json({ error: "method_not_allowed" }, 405);
     }
@@ -159,4 +254,4 @@ export default {
   }
 };
 
-export const _test = { feedbackMessage, chatMessages, parseJSON, feedbackPrompt, chatPrompt };
+export const _test = { feedbackMessage, chatMessages, readingMessage, parseJSON, feedbackPrompt, chatPrompt, readingPrompt };

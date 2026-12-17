@@ -11,12 +11,15 @@
 
   /* ---------- progress (this browser only) ---------- */
   const LS = "piptalk.v1";
-  const fresh = () => ({ name: "", age: "", stars: 0, best: {}, streak: { last: "", days: 0 }, baseF0: 0, baseN: 0, chats: 0, tries: 0, rate: 1 });
+  const fresh = () => ({ name: "", age: "", stars: 0, best: {}, streak: { last: "", days: 0 }, baseF0: 0, baseN: 0, chats: 0, tries: 0, rate: 1, voice: "natural", read: {}, custom: [] });
   function load() { try { const j = JSON.parse(localStorage.getItem(LS) || "null"); return Object.assign(fresh(), j && typeof j === "object" ? j : {}); } catch (e) { return fresh(); } }
   let S = load();
+  if (!S.read || typeof S.read !== "object" || Array.isArray(S.read)) S.read = {};
+  if (!Array.isArray(S.custom)) S.custom = [];
   function save() { try { localStorage.setItem(LS, JSON.stringify(S)); return true; } catch (e) { return false; } }
   function storageWorks() { try { localStorage.setItem("__pip", "1"); localStorage.removeItem("__pip"); return true; } catch (e) { return false; } }
   const level = () => ({ "4-6": 1, "7-9": 2, "10-12": 3 })[S.age] || 2;
+  const silenceFor = () => ({ 1: 1.8, 2: 1.5, 3: 1.3 })[level()];     // younger children pause longer mid-sentence
   const today = (d = new Date()) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
   function markPractice() {
     const t = today(), y = today(new Date(Date.now() - 864e5));
@@ -31,10 +34,10 @@
 
   /* ---------- what this device can do ---------- */
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  const CAPS = { ai: null, sr: !!SR, mic: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia), tts: "speechSynthesis" in window, secure: !!window.isSecureContext };
+  const CAPS = { ai: null, sr: !!SR, mic: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia), tts: "speechSynthesis" in window, secure: !!window.isSecureContext, neural: null };
   async function checkAI() {
-    try { const r = await fetch("/api/coach", { cache: "no-store" }); const j = await r.json(); CAPS.ai = !!(j && j.ok); }
-    catch (e) { CAPS.ai = false; }
+    try { const r = await fetch("/api/coach", { cache: "no-store" }); const j = await r.json(); CAPS.ai = !!(j && j.ok); CAPS.neural = !!(j && j.tts); }
+    catch (e) { CAPS.ai = false; CAPS.neural = false; }
   }
   async function coach(body, ms = 16000) {
     const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms);
@@ -102,45 +105,149 @@
   const pipHTML = (cls = "", state = "idle") => `<div class="pip-wrap ${cls}" data-state="${state}">${pipSVG()}<div class="think-dots" aria-hidden="true"><i></i><i></i><i></i></div></div>`;
   function setPip(state) { $$(".pip-wrap.main").forEach(p => { p.dataset.state = state; }); }
 
-  /* ---------- Pip's voice (device text-to-speech) ---------- */
+  /* ---------- Pip's voice: a natural voice from the server (Workers AI), the device voice as backup ---------- */
   const NOVELTY = /^(Albert|Bad News|Bahh|Bells|Boing|Bubbles|Cellos|Wobble|Deranged|Good News|Hysterical|Jester|Organ|Superstar|Trinoids|Whisper|Zarvox|Fred|Junior|Ralph|Kathy)\b/i;
   const FEM = /\b(female|samantha|karen|moira|tessa|serena|victoria|allison|ava|susan|zira|aria|jenny|michelle|libby|sonia|clara|emma|catherine|fiona|kate|joanna|salli|kimberly|ivy|nicky|hazel|sara|amy|olivia|nova|zoe|google us english)\b/i;
+  const NATURAL_NAME = /natural|neural|online|premium|enhanced|siri/i;
   function englishVoices() { try { return (speechSynthesis.getVoices() || []).filter(v => /^en/i.test(v.lang) && !NOVELTY.test(v.name)); } catch (e) { return []; } }
   function pipVoice() {
     const sc = v => (/natural|neural|online/i.test(v.name) ? 50 : 0) + (/premium|enhanced|siri/i.test(v.name) ? 35 : 0) + (/google/i.test(v.name) ? 20 : 0) +
-      (FEM.test(v.name) ? 15 : 0) + (/^en[-_]US/i.test(v.lang) ? 8 : /^en[-_]GB/i.test(v.lang) ? 5 : 0);
+      (FEM.test(v.name) ? 15 : 0) + (/^en[-_]US/i.test(v.lang) ? 8 : /^en[-_]GB/i.test(v.lang) ? 5 : 0) + (v.localService === false ? 4 : 0);
     return englishVoices().sort((a, b) => sc(b) - sc(a))[0] || null;
   }
   const spoken = t => String(t || "").replace(/[\p{Extended_Pictographic}\u{FE0F}\u{200D}\u{20E3}]/gu, "").replace(/…/g, "...").replace(/[*_~#↗↘]/g, "").replace(/\s+/g, " ").trim();
+  // device voice settings per feeling; the natural voice uses playback speed instead (shift = let the pitch move with the speed)
   const FEEL_TTS = { excited: { pitch: 1.7, rate: 1.1 }, robot: { pitch: .7, rate: .9, robot: true }, sleepy: { pitch: .85, rate: .7 }, surprised: { pitch: 1.6, rate: 1 }, mouse: { pitch: 2, rate: 1.15 }, giant: { pitch: .2, rate: .72 } };
-  let speakToken = 0;
-  function say(text, o = {}) {
+  const FEEL_NEURAL = { excited: { rate: 1.1, shift: true }, sleepy: { rate: .8 }, surprised: { rate: 1.06, shift: true }, mouse: { rate: 1.35, shift: true }, giant: { rate: .74, shift: true } };
+  const useNeural = () => CAPS.neural === true && S.voice !== "device";
+
+  // Split into sentences; a piece that starts in lower case (“Oh no!” cried Nam.) stays with the one before.
+  function sentencesOf(text) {
+    const out = [];
+    (String(text).match(/[^.!?]+(?:[.!?]+["”’)]*|$)/g) || []).forEach(p => {
+      p = p.trim(); if (!p) return;
+      if (out.length && /^[^A-Za-z0-9]*[a-z]/.test(p)) out[out.length - 1] += " " + p; else out.push(p);
+    });
+    return out;
+  }
+  function chunks(text, max = 220) {
+    const out = []; let cur = "";
+    sentencesOf(text).forEach(p => { if (cur && (cur + " " + p).length > max) { out.push(cur); cur = p; } else cur = cur ? cur + " " + p : p; });
+    if (cur) out.push(cur);
+    return out.flatMap(c => c.length <= 560 ? [c] : c.match(/.{1,560}(\s|$)/g) || [c.slice(0, 560)]);
+  }
+
+  // One shared <audio>. It is "unlocked" by the first tap, so later playback (after a fetch) is allowed on iPhone and iPad.
+  const AUD = new Audio(); AUD.preload = "auto";
+  let unlocked = false;
+  function silentWav() {
+    const n = 400, b = new ArrayBuffer(44 + n * 2), v = new DataView(b), w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+    w(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); w(8, "WAVE"); w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, 8000, true); v.setUint32(28, 16000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, "data"); v.setUint32(40, n * 2, true);
+    return URL.createObjectURL(new Blob([b], { type: "audio/wav" }));
+  }
+  function unlockAudio() {
+    if (unlocked || !AUD.paused) return; unlocked = true;
+    try { AUD.src = silentWav(); const p = AUD.play(); if (p && p.catch) p.catch(e => { if (e && e.name === "NotAllowedError") unlocked = false; }); } catch (e) { unlocked = false; }
+  }
+  document.addEventListener("pointerdown", unlockAudio, { capture: true, passive: true });
+  document.addEventListener("keydown", unlockAudio, { capture: true });
+
+  const TTS_CACHE = new Map(); let ttsFails = 0;
+  function ttsURL(text) {
+    if (TTS_CACHE.has(text)) { const v = TTS_CACHE.get(text); TTS_CACHE.delete(text); TTS_CACHE.set(text, v); return v; }
+    const p = (async () => {
+      const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 9000);
+      try {
+        const r = await fetch("/api/tts", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text }), signal: ctl.signal });
+        if (!r.ok) throw new Error("tts_" + r.status);
+        const b = await r.blob(); if (b.size < 200) throw new Error("tts_empty");
+        ttsFails = 0; return URL.createObjectURL(b);
+      } finally { clearTimeout(t); }
+    })();
+    p.catch(() => { TTS_CACHE.delete(text); if (++ttsFails >= 3) CAPS.neural = false; });   // keeps failing: use the device voice
+    TTS_CACHE.set(text, p);
+    while (TTS_CACHE.size > 60) { const [k, v] = TTS_CACHE.entries().next().value; TTS_CACHE.delete(k); v.then(u => setTimeout(() => URL.revokeObjectURL(u), 60000), () => {}); }
+    return p;
+  }
+  function playURL(url, o, my) {
+    return new Promise((resolve, reject) => {
+      if (my !== speakToken) return resolve();
+      let done = false, guard = 0;
+      const fin = ok => { if (done) return; done = true; clearTimeout(guard); AUD.onended = AUD.onerror = AUD.onpause = AUD.onloadedmetadata = null; ok ? resolve() : reject(new Error("play")); };
+      AUD.onended = () => fin(true); AUD.onerror = () => fin(false);
+      AUD.onpause = () => { if (my !== speakToken) fin(true); };
+      AUD.onloadedmetadata = () => { if (isFinite(AUD.duration)) { clearTimeout(guard); guard = setTimeout(() => fin(true), AUD.duration / o.rate * 1000 + 1500); } };
+      guard = setTimeout(() => fin(true), 30000);
+      AUD.src = url;
+      AUD.defaultPlaybackRate = AUD.playbackRate = o.rate;
+      const keep = !o.shift; try { AUD.preservesPitch = keep; AUD.mozPreservesPitch = keep; AUD.webkitPreservesPitch = keep; } catch (e) {}
+      const p = AUD.play(); if (p && p.catch) p.catch(() => fin(false));
+    });
+  }
+  function deviceSay(parts, o, my) {          // parts: [[text, index]]
     return new Promise(resolve => {
-      const clean = spoken(text);
-      if (!CAPS.tts || !clean) return resolve();
-      const syn = window.speechSynthesis, my = ++speakToken;
-      try { syn.cancel(); } catch (e) {}
-      const parts = o.robot ? clean.split(/\s+/) : [clean], v = pipVoice();
-      let left = parts.length, ended = false;
-      const done = () => { if (ended) return; ended = true; if (my === speakToken) setPip(o.after || "idle"); resolve(); };
-      setPip("talking");
-      parts.forEach(p => {
+      if (!CAPS.tts || !parts.length) return resolve();
+      const syn = window.speechSynthesis, v = pipVoice(), natural = !!(v && NATURAL_NAME.test(v.name));
+      const feel = (o.feel && FEEL_TTS[o.feel]) || {}, robot = o.robot || feel.robot;
+      const pieces = []; parts.forEach(([p, k]) => (robot ? p.split(/\s+/) : [p]).forEach(x => pieces.push([x, k])));
+      let left = pieces.length, ended = false, chars = 0;
+      const done = () => { if (ended) return; ended = true; resolve(); };
+      const rate = Math.max(.5, Math.min(1.6, (feel.rate || 1) * (o.rate || 1) * (S.rate || 1) * .95));
+      pieces.forEach(([p, k], n) => {
+        chars += p.length;
         const u = new SpeechSynthesisUtterance(p);
         if (v) { u.voice = v; u.lang = v.lang; } else u.lang = "en-US";
-        u.rate = Math.max(.5, Math.min(1.6, (o.rate || 1) * (S.rate || 1) * .95)); u.pitch = o.pitch == null ? 1.3 : o.pitch;
+        u.rate = rate; u.pitch = feel.pitch != null ? feel.pitch : o.pitch != null ? o.pitch : natural ? 1.12 : 1.3;
+        if (o.onPart && (n === 0 || pieces[n - 1][1] !== k)) u.onstart = () => { if (my === speakToken) o.onPart(k); };
         u.onend = u.onerror = () => { if (--left <= 0) done(); };
         syn.speak(u);
       });
-      setTimeout(done, 2500 + clean.length * 110);        // some browsers never fire onend
+      setTimeout(done, 2500 + chars * 110 / rate);     // some browsers never fire onend
     });
   }
-  function stopSpeaking() { speakToken++; try { window.speechSynthesis.cancel(); } catch (e) {} }
+  let speakToken = 0;
+  const say = (text, o = {}) => sayParts(chunks(spoken(text)), o);
+  /* Speaks the parts in order. o: {feel, robot, rate, pitch, after, onPart(i) (-1 at the end)} */
+  async function sayParts(parts, o = {}) {
+    const list = parts.map((p, i) => [spoken(p), i]).filter(x => x[0]);
+    const my = ++speakToken;
+    try { window.speechSynthesis.cancel(); } catch (e) {}
+    try { AUD.pause(); } catch (e) {}
+    if (!list.length) return;
+    setPip("talking");
+    let n = 0;
+    if (useNeural() && !o.robot && o.feel !== "robot") {
+      const feel = (o.feel && FEEL_NEURAL[o.feel]) || {};
+      const rate = Math.max(.5, Math.min(2, (feel.rate || 1) * (o.rate || 1) * (S.rate || 1)));
+      for (; n < list.length && my === speakToken && useNeural(); n++) {
+        try {
+          const now = ttsURL(list[n][0]);
+          if (n + 1 < list.length) ttsURL(list[n + 1][0]).catch(() => {});     // fetch the next sentence while this one plays
+          const url = await now;
+          if (my !== speakToken) return;
+          o.onPart && o.onPart(list[n][1]);
+          await playURL(url, { rate, shift: feel.shift }, my);
+        } catch (e) { break; }                                                 // the device voice says the rest
+      }
+    }
+    if (my === speakToken && n < list.length) await deviceSay(list.slice(n), o, my);
+    if (my === speakToken) { setPip(o.after || "idle"); o.onPart && o.onPart(-1); }
+  }
+  function stopSpeaking() { speakToken++; try { window.speechSynthesis.cancel(); } catch (e) {} try { AUD.pause(); } catch (e) {} }
 
   /* ---------- listening: live pitch/volume + browser speech recognition ---------- */
+  /* Stops by itself when the child has finished:
+     - after a short silence (longer for younger children, who pause more mid-sentence), or
+     - sooner when o.isComplete(L) says all the target words have been heard.
+     The noise floor keeps adapting, and the "still talking" gate follows the child's own speaking level (hysteresis),
+     so a soft last word or a noisy room does not cut the child off or keep the mic open forever. */
   let ACTIVE = null;
   function createListener(o) {
-    const L = { frames: [], finals: [], interim: "", srError: null };
-    let ctx, stream, analyser, buf, raf, rec, srEnded = Promise.resolve(), t0 = 0, run = 0, speechAt = -1, lastLoud = 0, floor = null, finished = false;
+    const L = { frames: [], finals: [], interim: "", srError: null, srFatal: false, state: "waiting", complete: false, quiet: 0, endIn: 1, reason: "" };
+    let ctx, stream, analyser, buf, raf, rec, srEndResolve = () => {}, srEnded = Promise.resolve(), t0 = 0, run = 0, speechAt = -1, lastLoud = 0,
+      noise = null, speechLvl = 0, talking = false, finished = false, restarts = 0;
+    const silence = o.silence || silenceFor(), doneQuiet = o.doneQuiet || .6;
     L.done = new Promise(r => { L._resolve = r; });
     L.text = () => (L.finals.map(a => a[0]).join(" ") + " " + L.interim).replace(/\s+/g, " ").trim();
     L.candidates = () => {
@@ -149,6 +256,15 @@
       if (L.interim) c.push(L.text());
       return c.map(x => String(x).trim()).filter(Boolean);
     };
+    const norm = t => V.words(t).join(" ");
+    function addFinal(alts) {            // Android Chrome repeats earlier text in later results: replace instead of adding
+      const top = norm(alts[0]), prev = L.finals[L.finals.length - 1];
+      if (!top) return;
+      if (prev) { const p = norm(prev[0]); if (top === p) return; if (p && top.startsWith(p + " ")) { L.finals[L.finals.length - 1] = alts; return; } }
+      L.finals.push(alts);
+    }
+    function setState(st) { if (L.state !== st) { L.state = st; o.onState && o.onState(st, L); } }
+    function checkComplete() { if (o.isComplete && !L.complete) { try { L.complete = !!o.isComplete(L); } catch (e) {} } }
     function finish() {
       if (finished) return; finished = true; cancelAnimationFrame(raf);
       try { stream && stream.getTracks().forEach(t => t.stop()); } catch (e) {}
@@ -164,13 +280,18 @@
             let interim = "";
             for (let i = ev.resultIndex; i < ev.results.length; i++) {
               const r = ev.results[i];
-              if (r.isFinal) { const alts = []; for (let k = 0; k < r.length; k++) alts.push(r[k].transcript); L.finals.push(alts); }
+              if (r.isFinal) { const alts = []; for (let k = 0; k < r.length; k++) alts.push(r[k].transcript); addFinal(alts); }
               else interim += r[0].transcript;
             }
-            L.interim = interim; o.onWords && o.onWords(L.text());
+            L.interim = interim; checkComplete(); o.onWords && o.onWords(L.text(), L);
           };
-          rec.onerror = ev => { L.srError = (ev && ev.error) || "error"; };
-          srEnded = new Promise(r => { rec.onend = r; });
+          rec.onerror = ev => { L.srError = (ev && ev.error) || "error"; if (/not-allowed|service-not-allowed|audio-capture|language-not-supported/.test(L.srError)) L.srFatal = true; };
+          srEnded = new Promise(r => { srEndResolve = r; });
+          rec.onend = () => {                                             // browsers end recognition on their own: start it again
+            if (L.interim) { addFinal([L.interim]); L.interim = ""; }
+            if (!finished && !L.srFatal && restarts < 20) { restarts++; try { rec.start(); return; } catch (e) {} }
+            srEndResolve();
+          };
           rec.start();
         } catch (e) { rec = null; L.srError = "start"; }
       }
@@ -179,17 +300,33 @@
       try { await ctx.resume(); } catch (e) {}
       const src = ctx.createMediaStreamSource(stream); analyser = ctx.createAnalyser(); analyser.fftSize = 2048; src.connect(analyser);
       buf = new Float32Array(analyser.fftSize); t0 = performance.now();
+      o.onState && o.onState("waiting", L);
       const tick = () => {
         if (finished) return;
         analyser.getFloatTimeDomainData(buf);
         const fr = V.analyseFrame(buf, ctx.sampleRate); fr.t = (performance.now() - t0) / 1000; L.frames.push(fr);
-        if (floor == null && fr.t >= .35) floor = V.median(L.frames.map(f => f.rms));
-        const gate = floor == null ? .02 : Math.max(.012, floor * 3);
-        if (fr.rms > gate) { if (++run >= 3) { if (speechAt < 0) speechAt = fr.t; lastLoud = fr.t; } } else run = 0;
+        if (noise == null && fr.t >= .3) noise = Math.max(.002, V.median(L.frames.map(f => f.rms)));
+        const onGate = noise == null ? .02 : Math.max(.012, noise * 3.2);
+        const offGate = noise == null ? .015 : Math.max(.008, noise * 1.8, speechLvl * .16);
+        const voiced = fr.f0 > 0 && fr.clarity >= .85;
+        const loud = talking ? fr.rms > offGate || (voiced && fr.rms > offGate * .7) : fr.rms > onGate;
+        if (loud) {
+          if (++run >= 3) {
+            talking = true; if (speechAt < 0) speechAt = fr.t; lastLoud = fr.t;
+            speechLvl = !speechLvl ? fr.rms : fr.rms > speechLvl ? speechLvl * .8 + fr.rms * .2 : speechLvl * .995 + fr.rms * .005;
+          }
+        } else {
+          run = 0;
+          if (talking && fr.t - lastLoud > .25) talking = false;
+          if (noise != null && !talking && fr.rms < onGate) noise = fr.rms < noise ? noise * .9 + fr.rms * .1 : noise * .995 + fr.rms * .005;
+        }
+        L.quiet = speechAt >= 0 ? fr.t - lastLoud : 0;
+        L.endIn = L.complete ? doneQuiet : silence;
+        setState(speechAt < 0 ? "waiting" : L.quiet < .35 ? "hearing" : "pause");
         o.onLive && o.onLive(fr, L);
-        const quietAfter = speechAt >= 0 && fr.t - lastLoud > (o.silence || 1.6);
-        const nothing = speechAt < 0 && fr.t > (o.waitFor || 7);
-        if (quietAfter || nothing || fr.t > (o.max || 12)) { L.stop(); return; }
+        const reason = speechAt >= 0 && L.quiet > L.endIn ? (L.complete ? "complete" : "silence")
+          : speechAt < 0 && fr.t > (o.waitFor || 7) ? "nothing" : fr.t > (o.max || 12) ? "max" : "";
+        if (reason) { L.reason = reason; setState("done"); L.stop(); return; }
         raf = requestAnimationFrame(tick);
       };
       raf = requestAnimationFrame(tick);
@@ -205,6 +342,15 @@
     };
     L.abort = () => { finish(); if (rec) try { rec.abort(); } catch (e) {} L._resolve(null); };
     return L;
+  }
+  const MIC_TXT = { waiting: "I'm listening… 👂", hearing: "Listening… 🎶", pause: "All done? ✋", done: "Got it! 👍" };
+  function micUI(mic, label, txt) {           // the label and the "finishing" ring follow the listener
+    txt = Object.assign({}, MIC_TXT, txt || {});
+    return {
+      onState: st => { label.textContent = txt[st] || ""; mic.dataset.state = st; },
+      onLive: (fr, L) => { mic.style.setProperty("--hold", L.state === "pause" ? Math.min(1, L.quiet / L.endIn).toFixed(3) : "0"); },
+      reset: text => { mic.classList.remove("on"); mic.dataset.state = ""; mic.style.setProperty("--hold", "0"); label.textContent = text; }
+    };
   }
   function micError(e) {
     const n = e && e.name;
@@ -240,12 +386,16 @@
     const pts = recent.filter(f => f.f0 > 0 && f.clarity >= .75).map(f => { const p = { x: x(f.t), y: y(12 * Math.log2(f.f0 / ref)), gap: prevT != null && f.t - prevT > .15 }; prevT = f.t; return p; });
     strokeLine(g, pts, w);
   }
-  function drawContour(canvas, m) {
+  function drawContour(canvas, m, pauses) {
     const { g, w, h } = fit(canvas); g.clearRect(0, 0, w, h);
     g.setLineDash([4, 8]); g.strokeStyle = "rgba(31,35,64,.12)"; g.lineWidth = 2; g.beginPath(); g.moveTo(10, h / 2); g.lineTo(w - 10, h / 2); g.stroke(); g.setLineDash([]);
     const c = m.contour || []; if (c.length < 2) return;
     const t0 = c[0].t, t1 = c[c.length - 1].t, span = Math.max(t1 - t0, .3);
     const x = t => 16 + (t - t0) / span * (w - 32), y = st => h / 2 - Math.max(-9, Math.min(9, st)) / 9 * (h * .4);
+    (pauses || []).forEach(p => {
+      const a = Math.max(16, x(p.t)), b = Math.min(w - 16, x(p.t + p.dur)); if (b <= a) return;
+      g.fillStyle = p.dur >= 1.5 ? "rgba(255,122,107,.16)" : "rgba(79,168,255,.13)"; g.fillRect(a, 6, Math.max(2, b - a), h - 12);
+    });
     const pts = c.map((p, i) => ({ x: x(p.t), y: y(p.st), gap: i > 0 && p.t - c[i - 1].t > .2 }));
     strokeLine(g, pts, w);
     const last = pts[pts.length - 1];
@@ -330,7 +480,7 @@
       <div class="card hero">
         ${pipHTML("main")}
         <div>
-          <div class="bubble" id="homeBubble">${hi} Ready to make your voice sparkle? ✨<small>${esc(choose(["Tip: questions like “Is it big?” go UP at the end! ↗", "Tip: say your words like a happy rollercoaster! 🎢", "Tip: a big smile makes a bright voice! 😁", "Tip: try Voice Actor and talk like a robot, then a giant! 🎭"]))}</small></div>
+          <div class="bubble" id="homeBubble">${hi} Ready to make your voice sparkle? ✨<small>${esc(choose(["Tip: questions like “Is it big?” go UP at the end! ↗", "Tip: say your words like a happy rollercoaster! 🎢", "Tip: a big smile makes a bright voice! 😁", "Tip: try Voice Actor and talk like a robot, then a giant! 🎭", "Tip: in Read Aloud, take a little breath at every full stop! 📖"]))}</small></div>
           <div class="row"><a class="btn primary" href="#m/${next.id}">▶ Start talking</a><a class="btn sky" href="#chat">💬 Chat with Pip</a></div>
         </div>
       </div>
@@ -341,6 +491,7 @@
           <div><div class="m-progress"><i style="width:${n ? Math.round(d / n * 100) : 0}%"></i></div><div class="small" style="margin-top:6px;color:var(--ink-2)">${d} / ${n} done</div></div></a>`;
       }).join("")}</div>
       <div class="wide-cards" style="margin-top:16px">
+        <a class="feature tint-grape" href="#read"><span class="f-emoji">📖</span><div><h3>Read Aloud</h3><p class="small" style="color:var(--ink-2)">Read a story. Pip checks your words and your storyteller voice</p></div></a>
         <a class="feature tint-sky" href="#chat"><span class="f-emoji">💬</span><div><h3>Chat with Pip</h3><p class="small" style="color:var(--ink-2)">Answer Pip's silly questions out loud</p></div></a>
         <a class="feature tint-sun" href="#stickers"><span class="f-emoji">${sticker ? C.stickers[sticker - 1] : "🏅"}</span><div><h3>Sticker book</h3><p class="small" style="color:var(--ink-2)">${sticker >= C.stickers.length ? "You have them all! 🎉" : toNext + " more ⭐ for the next sticker"}</p></div></a>
       </div></section>`;
@@ -383,7 +534,7 @@
           <p class="hint">${hintHTML(item)}</p>
           <div class="controls">
             <div><button class="round" id="hearBtn" aria-label="Hear Pip say it">🔊</button><span class="round-label">Hear Pip</span></div>
-            <div><button class="mic" id="micBtn" aria-label="Tap and talk"><span class="ring"></span><span class="ring"></span>
+            <div><button class="mic" id="micBtn" aria-label="Tap and talk"><span class="hold"></span><span class="ring"></span><span class="ring"></span>
               <svg class="mic-ico" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 14.5a3.5 3.5 0 0 0 3.5-3.5V6a3.5 3.5 0 1 0-7 0v5a3.5 3.5 0 0 0 3.5 3.5Zm6-3.5a1 1 0 1 0-2 0 4 4 0 0 1-8 0 1 1 0 1 0-2 0 6 6 0 0 0 5 5.91V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-2.09A6 6 0 0 0 18 11Z"/></svg>
               <span class="stop-sq"></span></button><div class="mic-label" id="micLabel">Tap &amp; talk</div></div>
             <div><button class="round" id="nextBtn" aria-label="Next sentence">⏭</button><span class="round-label">${i + 1 < items.length ? "Next" : "Finish"}</span></div>
@@ -392,7 +543,7 @@
         </div>
       </div>
       <div id="results"></div></section>`;
-    $("#hearBtn").onclick = () => { if (ACTIVE) return; const t = FEEL_TTS[item.feel] || {}; say(item.text, Object.assign({ pitch: 1.25 }, t)); };
+    $("#hearBtn").onclick = () => { if (ACTIVE) return; say(item.text, { feel: item.feel }); };
     $("#nextBtn").onclick = () => { stopAll(); if (MS.i + 1 < MS.items.length) { MS.i++; renderItem(); window.scrollTo({ top: 0, behavior: "smooth" }); } else missionDone(); };
     $("#micBtn").onclick = () => listenForItem(item);
   }
@@ -402,15 +553,18 @@
     stopSpeaking();
     const mic = $("#micBtn"), label = $("#micLabel"), live = $("#live"), canvas = $("#liveCanvas"), heard = $("#heard");
     $("#results").innerHTML = ""; $("#sentence").innerHTML = sentenceHTML(item.text);
-    mic.classList.add("on"); label.textContent = "Listening… tap to stop"; live.hidden = false; heard.textContent = ""; setPip("listening");
-    const L = createListener({ silence: 1.6, max: 12, waitFor: 7, onLive: (f, l) => drawLive(canvas, l.frames), onWords: t => { heard.textContent = "“" + t + "”"; } });
+    mic.classList.add("on"); live.hidden = false; heard.textContent = ""; setPip("listening");
+    const ui = micUI(mic, label);
+    const L = createListener({ max: 12, waitFor: 7,
+      isComplete: l => { const c = l.candidates(); if (!c.length) return false; const a = V.bestAlign(item.text, c); return a.score >= .85 && a.matched[a.matched.length - 1]; },
+      onState: ui.onState, onLive: (f, l) => { ui.onLive(f, l); drawLive(canvas, l.frames); }, onWords: t => { heard.textContent = "“" + t + "”"; } });
     ACTIVE = L;
     try { await L.start(); }
-    catch (e) { ACTIVE = null; mic.classList.remove("on"); label.textContent = "Tap & talk"; live.hidden = true; setPip("idle"); toast(micError(e)); return; }
+    catch (e) { ACTIVE = null; ui.reset("Tap & talk"); live.hidden = true; setPip("idle"); toast(micError(e)); return; }
     const res = await L.done;
     if (ACTIVE === L) ACTIVE = null;
     if (!res || !document.body.contains(mic)) return;
-    mic.classList.remove("on"); label.textContent = "Tap & talk again";
+    ui.reset("Tap & talk again");
     evaluate(item, res);
   }
   async function evaluate(item, res) {
@@ -522,7 +676,7 @@
       <div class="thread" id="thread" aria-live="polite"></div>
       <div class="card chat-bar">
         <div><button class="round" id="typeBtn" aria-label="Type instead">⌨️</button><span class="round-label">Type</span></div>
-        <div><button class="mic" id="micBtn" aria-label="Tap and answer"><span class="ring"></span><span class="ring"></span>
+        <div><button class="mic" id="micBtn" aria-label="Tap and answer"><span class="hold"></span><span class="ring"></span><span class="ring"></span>
           <svg class="mic-ico" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 14.5a3.5 3.5 0 0 0 3.5-3.5V6a3.5 3.5 0 1 0-7 0v5a3.5 3.5 0 0 0 3.5 3.5Zm6-3.5a1 1 0 1 0-2 0 4 4 0 0 1-8 0 1 1 0 1 0-2 0 6 6 0 0 0 5 5.91V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-2.09A6 6 0 0 0 18 11Z"/></svg>
           <span class="stop-sq"></span></button><div class="mic-label" id="micLabel">Tap &amp; answer</div></div>
         <div><button class="round" id="replayBtn" aria-label="Hear Pip again">🔁</button><span class="round-label">Again</span></div>
@@ -586,13 +740,17 @@
     if (!CAPS.sr) { toast("This browser can't turn speech into words. Tap ⌨️ to type instead."); return; }
     stopSpeaking();
     const mic = $("#micBtn"), label = $("#micLabel");
-    mic.classList.add("on"); label.textContent = "Listening…"; setPip("listening");
-    const L = createListener({ silence: 2, max: 20, waitFor: 8, onWords: t => { label.textContent = t.length > 28 ? "…" + t.slice(-28) : t; } });
+    mic.classList.add("on"); setPip("listening");
+    const ui = micUI(mic, label);
+    let words = "";
+    const L = createListener({ silence: silenceFor() + .4, max: 20, waitFor: 8, onLive: ui.onLive,
+      onState: st => { if (st === "waiting" || st === "done" || !words) ui.onState(st); else mic.dataset.state = st; },
+      onWords: t => { words = t; label.textContent = t.length > 28 ? "…" + t.slice(-28) : t; } });
     ACTIVE = L;
-    try { await L.start(); } catch (e) { ACTIVE = null; mic.classList.remove("on"); label.textContent = "Tap & answer"; setPip("idle"); toast(micError(e)); return; }
+    try { await L.start(); } catch (e) { ACTIVE = null; ui.reset("Tap & answer"); setPip("idle"); toast(micError(e)); return; }
     const res = await L.done; if (ACTIVE === L) ACTIVE = null;
     if (!res || !document.body.contains(mic)) return;
-    mic.classList.remove("on"); label.textContent = "Tap & answer";
+    ui.reset("Tap & answer");
     const text = res.text();
     if (!text) { setPip("idle"); const msg = "Oops, my feathers got in my ears! Can you say that again? 🪶"; toast(msg); say(msg); return; }
     const m = V.analyse(res.frames);
@@ -602,6 +760,259 @@
   function kidSaid(text, spark) {
     const t = { who: "kid", text, spark }; CH.turns.push(t); CH.kidTurns++; markPractice(); save(); updateTop(); addMsg(t);
     pipTurn(text);
+  }
+
+  /* ---------- Read Aloud: a paragraph or a story ---------- */
+  const TINTS = ["peach", "mint", "sky", "grape", "sun", "pink", "lilac"];
+  const allPassages = () => C.passages.concat(S.custom.map(c => ({ id: c.id, title: c.title, text: c.text, emoji: "📝", lv: level(), custom: true })));
+  const starsTxt = n => n > 0 ? "⭐".repeat(n) + "☆".repeat(3 - n) : "New";
+  function readCard(P, k) {
+    const st = S.read[P.id] || {}, n = V.words(P.text).length;
+    return `<a class="read-card tint-${TINTS[k % TINTS.length]}" href="#read/${P.id}"><span class="r-emoji">${P.emoji}</span>
+      <div><h3>${esc(P.title)}</h3><p class="small">${n} words · <span class="${st.best ? "" : "new"}">${starsTxt(st.best || 0)}</span></p>
+      ${st.wcpm ? `<p class="small muted">${st.wcpm} words a minute last time</p>` : ""}</div></a>`;
+  }
+  VIEWS.read = id => {
+    if (id) return reader(id);
+    const mine = C.passages.filter(p => p.lv === level()), more = C.passages.filter(p => p.lv !== level()).sort((a, b) => a.lv - b.lv);
+    app.innerHTML = `<section class="view">
+      <div class="practice-head"><a class="back" href="#home">‹ Home</a></div>
+      <div class="card hero">${pipHTML("main")}<div><h2>Read Aloud 📖</h2>
+        <p style="margin-top:6px;color:var(--ink-2)">Pick a story and read it out loud. Pip follows every word and listens to your storyteller voice: clear words, smooth reading, and a voice that goes up and down.</p></div></div>
+      <div class="section-title"><h2>Just right for you</h2><span class="muted small">Ages ${esc(S.age)}</span></div>
+      <div class="read-grid">${mine.map(readCard).join("")}</div>
+      ${S.custom.length ? `<div class="section-title"><h2>Your own texts</h2></div>
+        <div class="read-grid">${S.custom.map((c, k) => `<div class="custom-wrap">${readCard({ id: c.id, title: c.title, text: c.text, emoji: "📝" }, k + 3)}<button class="del" data-id="${esc(c.id)}" aria-label="Delete ${esc(c.title)}">✕</button></div>`).join("")}</div>` : ""}
+      <div class="section-title"><h2>More stories</h2><span class="muted small">Other levels</span></div>
+      <div class="read-grid">${more.map((p, k) => readCard(p, k + 1)).join("")}</div>
+      <details class="card custom-add"><summary>Grown-ups: add your own text</summary>
+        <p class="small muted" style="margin:8px 0 10px">Paste a short paragraph, for example from a school reader (up to 800 characters). It stays in this browser.</p>
+        <input class="field" id="cTitle" maxlength="40" placeholder="Title" aria-label="Title" style="text-align:left">
+        <textarea class="field" id="cText" maxlength="800" rows="5" placeholder="Paste or type the text here…" aria-label="Text to read"></textarea>
+        <button class="btn small" id="cSave" style="margin-top:10px">Add text</button></details></section>`;
+    $("#cSave").onclick = () => {
+      const text = $("#cText").value.replace(/\s+/g, " ").trim().slice(0, 800), title = $("#cTitle").value.replace(/\s+/g, " ").trim().slice(0, 40) || "My text";
+      if (V.words(text).length < 5) { toast("Please add at least a sentence or two. 🙂"); return; }
+      S.custom.unshift({ id: "c" + Date.now().toString(36), title, text }); S.custom = S.custom.slice(0, 5); save(); VIEWS.read();
+    };
+    $$(".custom-wrap .del").forEach(b => b.onclick = () => { if (confirm("Delete this text?")) { S.custom = S.custom.filter(c => c.id !== b.dataset.id); delete S.read[b.dataset.id]; save(); VIEWS.read(); } });
+  };
+
+  function passageHTML(text) {
+    let k = 0;
+    return sentencesOf(text).map((sent, si) => `<span class="sent" data-s="${si}">` + sent.split(/\s+/).map(tok => {
+      const n = V.words(tok).length, h = `<span class="w" data-k="${k}" data-n="${n}">${esc(tok)}</span>`; k += n; return h;
+    }).join(" ") + "</span>").join(" ");
+  }
+  let markedNow = -1;
+  function markPassage(box, al, final) {
+    const last = al ? al.matched.lastIndexOf(true) : -1;
+    let nowEl = null;
+    $$(".w", box).forEach(el => {
+      const k = +el.dataset.k, n = +el.dataset.n;
+      const hit = !!al && n > 0 && al.matched.slice(k, k + n).every(Boolean);
+      el.classList.toggle("done", !final && !!al && k + n - 1 <= last);
+      const now = !final && n > 0 && k <= last + 1 && last + 1 < k + n;
+      el.classList.toggle("now", now); if (now) nowEl = el;
+      el.classList.toggle("miss", !!final && n > 0 && !hit && k <= last);
+      el.classList.toggle("unread", !!final && k > last);
+    });
+    if (nowEl && +nowEl.dataset.k !== markedNow) {
+      markedNow = +nowEl.dataset.k;
+      const r = nowEl.getBoundingClientRect(), bar = $(".read-bar"), bottom = bar ? bar.getBoundingClientRect().top : window.innerHeight;
+      if (r.bottom > bottom - 20 || r.top < 80) window.scrollBy({ top: r.top - 140, behavior: "smooth" });
+    }
+  }
+
+  let RD = null;
+  function reader(id) {
+    const P = allPassages().find(p => p.id === id); if (!P) return go("read");
+    RD = { P }; markedNow = -1;
+    const st = S.read[P.id] || {}, n = V.words(P.text).length;
+    app.innerHTML = `<section class="view reader">
+      <div class="practice-head"><a class="back" href="#read">‹ Stories</a><b>📖 Read Aloud</b></div>
+      <div class="card read-head">${pipHTML("main")}
+        <div><h2>${P.emoji} ${esc(P.title)}</h2><p class="small muted" style="margin-top:2px">${n} words${st.best ? " · best " + starsTxt(st.best) : ""}${st.wcpm ? " · " + st.wcpm + " words a minute last time" : ""}</p>
+        <p class="hint" style="margin-top:8px">Read in your storyteller voice. Take a little breath at each full stop. Questions go <b>UP</b> ↗</p></div></div>
+      <div class="card passage lv${P.lv}" id="passage">${passageHTML(P.text)}</div>
+      <div class="card read-bar">
+        <div><button class="round" id="hearBtn" aria-label="Listen to Pip read it">🔊</button><span class="round-label" id="hearLabel">Listen first</span></div>
+        <div><button class="mic" id="micBtn" aria-label="Tap and read aloud"><span class="hold"></span><span class="ring"></span><span class="ring"></span>
+          <svg class="mic-ico" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 14.5a3.5 3.5 0 0 0 3.5-3.5V6a3.5 3.5 0 1 0-7 0v5a3.5 3.5 0 0 0 3.5 3.5Zm6-3.5a1 1 0 1 0-2 0 4 4 0 0 1-8 0 1 1 0 1 0-2 0 6 6 0 0 0 5 5.91V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-2.09A6 6 0 0 0 18 11Z"/></svg>
+          <span class="stop-sq"></span></button><div class="mic-label" id="micLabel">Tap &amp; read</div></div>
+        <div class="read-live"><canvas id="liveCanvas" aria-hidden="true"></canvas></div>
+      </div>
+      <div id="results"></div></section>`;
+    $("#hearBtn").onclick = () => listenFirst(P);
+    $("#micBtn").onclick = () => readAloud(P);
+  }
+  function hearReset() {
+    const btn = $("#hearBtn"); if (!btn) return;
+    btn.classList.remove("on"); btn.textContent = "🔊"; $("#hearLabel").textContent = "Listen first";
+    $$("#passage .sent").forEach(s => s.classList.remove("speaking"));
+  }
+  function listenFirst(P) {
+    if (ACTIVE) return;
+    const btn = $("#hearBtn");
+    if (btn.classList.contains("on")) { stopSpeaking(); hearReset(); setPip("idle"); return; }
+    btn.classList.add("on"); btn.textContent = "⏹"; $("#hearLabel").textContent = "Stop";
+    const sents = $$("#passage .sent");
+    sayParts(sentencesOf(P.text), { rate: P.lv === 1 ? .9 : 1, onPart: i => sents.forEach((s, k) => s.classList.toggle("speaking", k === i)) })
+      .then(() => { if (document.body.contains(btn)) hearReset(); });
+  }
+  async function readAloud(P) {
+    if (ACTIVE) { ACTIVE.stop(); return; }
+    if (!CAPS.mic || !CAPS.secure) { toast(micError()); return; }
+    stopSpeaking(); hearReset();
+    const mic = $("#micBtn"), label = $("#micLabel"), box = $("#passage"), canvas = $("#liveCanvas");
+    $("#results").innerHTML = ""; markPassage(box, null, false); markedNow = -1;
+    mic.classList.add("on"); setPip("listening");
+    const ui = micUI(mic, label, { waiting: "Start reading! 👀", hearing: "Reading… 🎶", pause: "Finished? ✋" });
+    const n = V.words(P.text).length;
+    let lastMark = 0;
+    const L = createListener({
+      silence: 3, doneQuiet: .9, waitFor: 10, max: Math.min(180, Math.round(n * 1.2 + 20)),
+      isComplete: l => { const a = V.alignWords(P.text, l.text()); return a.matched.lastIndexOf(true) >= n - 2 && a.score >= .5; },
+      onState: ui.onState, onLive: (f, l) => { ui.onLive(f, l); drawLive(canvas, l.frames); },
+      onWords: t => { const now = performance.now(); if (now - lastMark < 200) return; lastMark = now; markPassage(box, V.alignWords(P.text, t), false); }
+    });
+    ACTIVE = L;
+    try { await L.start(); }
+    catch (e) { ACTIVE = null; ui.reset("Tap & read"); setPip("idle"); toast(micError(e)); return; }
+    const res = await L.done;
+    if (ACTIVE === L) ACTIVE = null;
+    if (!res || !document.body.contains(mic)) return;
+    ui.reset("Tap & read again");
+    evaluateReading(P, res);
+  }
+  function localReadingFeedback(sc, r, hasWords) {
+    const cheer = hasWords && sc.coverage >= .95 && sc.accuracy >= .85 ? "You read the whole story, so clearly! 📚"
+      : hasWords && sc.accuracy >= .9 ? "So many clear words! 🌟" : sc.sparkle >= .6 ? "What a storyteller voice! 🎭" : "Brave reading! I love listening to you! 🦜";
+    const words = !hasWords ? "Pip can't check words in this browser, but your voice sounded great to me! 🦜"
+      : sc.missed.length ? "Let's practise “" + sc.missed.slice(0, 3).join("”, “") + "”. Tap 🔊 to hear " + (sc.missed.length > 1 ? "them" : "it") + ", then 🎤 to try. 🐌"
+      : sc.coverage < .6 ? "Try to read right to the end next time. You can do it! 🏁" : "I caught every word you read. Wow! 🌟";
+    const tips = [];
+    if (r.ok && r.flatShare > .5) tips.push([1 - r.flatShare, "Make your voice go up and down, like telling a story to a friend. 🎢"]);
+    if (sc.phrasing === "choppy") tips.push([.3, "Read a few words together, then take a little breath at the full stop. 🌬️"]);
+    if (sc.phrasing === "rushing") tips.push([.35, "Take a tiny breath at each full stop. A full stop means stop! 🛑"]);
+    if (!sc.strongEnd) tips.push([.4, "Keep your voice strong right to the very end! 💪"]);
+    if (sc.pace === "fast") tips.push([.5, "Slow down a little so every word can shine. 🐢"]);
+    if (sc.pace === "slow" && sc.phrasing !== "choppy") tips.push([.55, "Try reading a bit smoother, like a gentle river. 🌊"]);
+    if (r.ok && sc.sparkle < .55) tips.push([sc.sparkle, "Use a different voice for each person in the story! 🎭"]);
+    tips.sort((a, b) => a[0] - b[0]);
+    return { cheer, words, voice: tips.length ? tips[0][1] : "Make the questions go UP at the end, like a rocket! 🚀",
+      challenge: choose(["Read it again like a TV news reporter! 📺", "Read it to your teddy like a bedtime story! 🧸", "Read it with a giant smile on your face! 😁", "Read it once more and beat your speed! ⏱️"]) };
+  }
+  const readFbItems = fb => `<div class="fb-item fb-cheer"><span class="ico">🌟</span><span>${esc(fb.cheer)}</span></div>
+      <div class="fb-item fb-tip"><span class="ico">🗣️</span><span>${esc(fb.words)}</span></div>
+      <div class="fb-item fb-voice"><span class="ico">🎵</span><span>${esc(fb.voice)}</span></div>
+      <div class="fb-item fb-try"><span class="ico">🎯</span><span>${esc(fb.challenge)}</span></div>`;
+  async function evaluateReading(P, res) {
+    const r = V.analyseReading(res.frames, P.text), cands = res.candidates();
+    const al = V.bestAlign(P.text, cands), hasWords = al.heardCount > 0;
+    if (!r.ok && !hasWords) {
+      setPip("idle");
+      const msg = choose(["Squawk? I didn't hear any reading! Come closer and read nice and loud! 🦜", "Hmm, my feathers got in my ears! Try again, a bit louder! 🪶"]);
+      $("#results").innerHTML = `<div class="card" style="margin-top:16px;text-align:center"><p class="bubble up" style="display:inline-block">${esc(msg)}</p></div>`;
+      say(msg); return;
+    }
+    const sc = V.scoreReading(r, al, { level: P.lv });
+    if (!hasWords) {                                         // no speech recognition: score the voice only
+      sc.overall = .5 * sc.sparkle + .35 * sc.smooth + .15 * (sc.strongEnd ? 1 : .4);
+      sc.stars = r.ok ? (sc.overall >= .78 ? 3 : sc.overall >= .5 ? 2 : 1) : 0;
+    }
+    markPassage($("#passage"), hasWords ? al : null, true);
+    const prev = Object.assign({}, S.read[P.id] || {});
+    S.read[P.id] = { best: Math.max(prev.best || 0, sc.stars), wcpm: sc.wcpm || prev.wcpm || 0, acc: hasWords ? Math.round(sc.accuracy * 100) : prev.acc, at: today(), n: (prev.n || 0) + 1 };
+    S.tries++; addStars(sc.stars);
+    renderReadingResults(P, r, sc, prev, hasWords);
+    if (sc.stars === 3) { confetti(); setPip("happy"); await wait(1200); }
+    let fb = localReadingFeedback(sc, r, hasWords), fromAI = false;
+    if (CAPS.ai) {
+      setPip("thinking");
+      try {
+        const d = await coach({ task: "reading", title: P.title, words: sc.total, coveragePct: hasWords ? Math.round(sc.coverage * 100) : null, accuracyPct: hasWords ? Math.round(sc.accuracy * 100) : null,
+          missed: hasWords ? sc.missed.slice(0, 8) : [], wcpm: sc.wcpm, pace: sc.pace, pauses: r.pauses.length, longPauses: r.longPauses, sentences: r.sentences, phrasing: sc.phrasing,
+          rangeSt: Math.round(r.rangeSt * 10) / 10, flatPct: Math.round(r.flatShare * 100), sparklePct: Math.round(sc.sparkle * 100), strongEnd: sc.strongEnd, stars: sc.stars }, 20000);
+        if (d && d.cheer) { fb = { cheer: d.cheer, words: d.words || fb.words, voice: d.voice || fb.voice, challenge: d.challenge || fb.challenge }; fromAI = true; }
+      } catch (e) { /* keep the local feedback */ }
+    }
+    const box = $("#fbList"); if (!box || !document.body.contains(box)) return;
+    box.innerHTML = readFbItems(fb);
+    $("#fbSource").textContent = fromAI ? "Pip's AI coach" : "Pip's quick check";
+    say(fb.cheer + " " + fb.voice);
+  }
+  function renderReadingResults(P, r, sc, prev, hasWords) {
+    const pct = v => Math.round(v * 100) + "%";
+    const paceTxt = { slow: ["Take your time 🐢", ""], steady: ["Just right 👍", "good"], fast: ["Super speedy 🚀", "try"], unknown: ["", ""] }[sc.pace];
+    const phr = { smooth: ["Nice breaths at the full stops", "good"], choppy: ["Lots of little stops. Join words together", "try"], rushing: ["Take a breath at each full stop", "try"], unknown: ["", ""] }[sc.phrasing];
+    const shape = !r.ok ? "Pip couldn't see your voice shape" : r.flatShare > .5 ? "Some flat parts 🛣️" : r.rangeSt >= 5.5 ? "Storyteller voice! 🎭" : "Gentle hills 🌄";
+    let vs = "First read! 🎉";
+    if (prev.n) {
+      const parts = [];
+      if (hasWords && prev.acc != null) { const d = Math.round(sc.accuracy * 100) - prev.acc; parts.push((d >= 0 ? "+" : "") + d + "% clear words"); }
+      if (sc.wcpm && prev.wcpm) { const d = sc.wcpm - prev.wcpm; parts.push((d >= 0 ? "+" : "") + d + " words a minute"); }
+      vs = parts.length ? parts.join(" · ") : "Read again! 🔁";
+    }
+    const tile = (ico, name, val, sub, cls = "") => `<div class="tile"><span class="t-ico">${ico}</span><div><div class="t-name">${name}</div><div class="t-val">${val}</div>${sub ? `<div class="tag ${cls}">${esc(sub)}</div>` : ""}</div></div>`;
+    $("#results").innerHTML = `<div class="results">
+      <div class="card rings-card">
+        <div class="stars-row" aria-label="${sc.stars} stars">${[1, 2, 3].map(k => `<span class="${k <= sc.stars ? "" : "off"}">⭐</span>`).join("")}</div>
+        ${ringsSVG([[hasWords ? sc.accuracy : 0, "#33C99A"], [sc.sparkle, "#FFB547"], [sc.smooth, "#4FA8FF"]])}
+        <div class="legend">
+          <div><span><i style="background:#33C99A"></i>Clear words</span><b>${hasWords ? pct(sc.accuracy) : "not checked"}</b></div>
+          <div><span><i style="background:#FFB547"></i>Story voice</span><b>${r.ok ? pct(sc.sparkle) : "–"}</b></div>
+          <div><span><i style="background:#4FA8FF"></i>Smooth reading</span><b>${pct(sc.smooth)}</b></div>
+        </div>
+      </div>
+      <div style="display:grid;gap:16px">
+        <div class="card feedback-card">
+          <div class="fb-pip">${pipHTML("mini-fb")}<div><h3>Pip says</h3><span class="small muted" id="fbSource">${CAPS.ai ? "thinking…" : "Pip's quick check"}</span></div></div>
+          <div class="fb-list" id="fbList" aria-live="polite">${CAPS.ai ? '<div class="skeleton"></div><div class="skeleton" style="width:80%"></div><div class="skeleton" style="width:60%"></div>' : ""}</div>
+        </div>
+        <div class="tiles">
+          ${tile("📚", "Words read", hasWords ? sc.correct + " / " + sc.total : "–", hasWords ? (sc.coverage >= .95 ? "The whole story!" : "You read " + pct(sc.coverage) + " of it") : "Word checking isn't available here", hasWords && sc.coverage >= .95 ? "good" : "")}
+          ${tile("⏱️", "Speed", sc.wcpm ? sc.wcpm + " <small>words/min</small>" : Math.round(r.readSec) + " <small>seconds</small>", paceTxt[0], paceTxt[1])}
+          ${tile("🌬️", "Pauses", r.pauses.length + (r.longPauses ? ` <small>(${r.longPauses} long)</small>` : ""), phr[0], phr[1])}
+          ${tile("💪", "Strong to the end", sc.strongEnd ? "Yes!" : "Got quieter", sc.strongEnd ? "Loud and clear" : "Keep your voice up", sc.strongEnd ? "good" : "try")}
+          ${tile("📈", "Since last time", "", vs)}
+        </div>
+        <div class="card contour">
+          <div class="contour-label"><span>Your story voice</span><span class="tag ${r.ok && r.flatShare <= .5 ? "good" : ""}">${esc(shape)}</span></div>
+          <canvas id="contourCanvas" class="tall" aria-label="Line showing how your voice went up and down while reading"></canvas>
+          <p class="small muted" style="margin-top:8px">The line is your voice going up and down. Blue bands are your pauses, orange bands are long pauses.</p>
+        </div>
+        ${hasWords ? `<div class="card"><h3>${sc.missed.length ? "Tricky words" : "Tricky words: none! 🎉"}</h3>
+          ${sc.missed.length ? `<p class="small muted" style="margin:4px 0 10px">Pip didn't catch these. Tap 🔊 to hear one, then 🎤 to say it.</p>
+          <div class="chips">${sc.missed.slice(0, 8).map(w => `<div class="chip-word" data-w="${esc(w)}"><b>${esc(w)}</b><button class="say" aria-label="Hear ${esc(w)}">🔊</button><button class="try" aria-label="Say ${esc(w)}">🎤</button><span class="res" aria-live="polite"></span></div>`).join("")}</div>`
+            : `<p class="small muted" style="margin-top:4px">Pip caught every word you read.</p>`}</div>` : ""}
+        <div class="row"><button class="btn primary" id="againBtn">🎤 Read again</button><a class="btn ghost" href="#read">Another story</a></div>
+      </div></div>`;
+    if (!CAPS.ai) $("#fbList").innerHTML = "";
+    requestAnimationFrame(() => requestAnimationFrame(() => $$(".rings .val").forEach(c => { c.style.strokeDashoffset = c.dataset.off; })));
+    drawContour($("#contourCanvas"), r, r.pauses);
+    $$(".chip-word").forEach(ch => {
+      const w = ch.dataset.w;
+      ch.querySelector(".say").onclick = () => { if (!ACTIVE) say(w, { rate: .8 }); };
+      ch.querySelector(".try").onclick = e => tryWord(w, e.currentTarget, ch);
+    });
+    $("#againBtn").onclick = () => { window.scrollTo({ top: 0, behavior: "smooth" }); readAloud(P); };
+    const top = $("#results").getBoundingClientRect().top + window.scrollY - 90;
+    window.scrollTo({ top, behavior: "smooth" });
+  }
+  async function tryWord(word, btn, chip) {
+    if (ACTIVE) { ACTIVE.stop(); return; }
+    if (!CAPS.mic || !CAPS.secure) { toast(micError()); return; }
+    if (!CAPS.sr) { toast("This browser can't check words. Try Chrome, Edge or Safari."); return; }
+    stopSpeaking();
+    const out = chip.querySelector(".res"); btn.classList.add("on"); out.textContent = "👂"; chip.classList.remove("ok");
+    const L = createListener({ max: 5, waitFor: 5, silence: 1.2, isComplete: l => V.bestAlign(word, l.candidates()).score >= 1 });
+    ACTIVE = L;
+    try { await L.start(); } catch (e) { ACTIVE = null; btn.classList.remove("on"); out.textContent = ""; toast(micError(e)); return; }
+    const res = await L.done; if (ACTIVE === L) ACTIVE = null;
+    btn.classList.remove("on"); if (!res || !document.body.contains(chip)) return;
+    if (V.bestAlign(word, res.candidates()).score >= 1) { out.textContent = "✅"; chip.classList.add("ok"); say(choose(["Perfect!", "Yes! Super clear!", "Squawk! You got it!"])); }
+    else { out.textContent = "🔁"; say("Almost! Listen: " + word + ". Now you try!"); }
   }
 
   /* ---------- stickers ---------- */
@@ -635,11 +1046,12 @@
       <div class="card"><h3>Setup check</h3><ul class="check">
         <li><span>🎤</span><span><b>Microphone</b><br><span class="small muted">${CAPS.secure ? "Your browser will ask for permission the first time your child taps the microphone." : "The page must be opened over https for the microphone to work."}</span></span>${st(CAPS.mic && CAPS.secure)}</li>
         <li><span>🗣️</span><span><b>Word checking</b> (speech recognition)<br><span class="small muted">${CAPS.sr ? "Uses the browser's built-in speech recognition." : "This browser has none. Pip still scores voice sparkle and loudness. Chrome, Edge or Safari add word checking."}</span></span>${st(CAPS.sr)}</li>
-        <li><span>🦜</span><span><b>Pip's voice</b><br><span class="small muted">${nv ? nv + " English voices on this device." : "No English voice found. Install an English text-to-speech voice in the device settings."}</span></span>${st(CAPS.tts && nv > 0)}</li>
+        <li><span>🦜</span><span><b>Pip's voice</b><br><span class="small muted">${CAPS.neural ? (S.voice === "device" ? "A natural voice is available but switched off below. Using the device voice." : "Natural voice, made online by Cloudflare Workers AI. The device voice is the backup.")
+          : (CAPS.neural === false ? "The natural voice is not set up on the server, so Pip uses the device voice. " : "") + (nv ? nv + " English voices on this device." : "No English voice found on this device. Install one in the device settings.")}</span></span>${st(CAPS.neural || (CAPS.tts && nv > 0), CAPS.neural == null)}</li>
         <li><span>✨</span><span><b>AI coach</b> (feedback and chat)<br><span class="small muted">${CAPS.ai ? "Connected." : CAPS.ai === false ? "Not available right now. Pip uses built-in tips instead, and chat uses ready-made questions." : ""}</span></span>${st(CAPS.ai, CAPS.ai == null)}</li>
         <li><span>💾</span><span><b>Progress saving</b><br><span class="small muted">${storageWorks() ? "Saved in this browser on this device." : "This browser cannot save progress (private mode or blocked storage)."}</span></span>${st(storageWorks())}</li>
       </ul>
-      <div class="row" style="margin-top:16px"><button class="btn small sky" id="micTest">🎤 Test the microphone (4 s)</button><span class="small" id="micTestOut" aria-live="polite"></span></div></div>
+      <div class="row" style="margin-top:16px"><button class="btn small sky" id="micTest">🎤 Test the microphone (4 s)</button><button class="btn small ghost" id="voiceTest">🔊 Test Pip's voice</button><span class="small" id="micTestOut" aria-live="polite"></span></div></div>
 
       <div class="card"><h3>Child settings</h3>
         <div class="row"><input class="field" id="setName" maxlength="20" style="max-width:260px;text-align:left" value="${esc(S.name)}" placeholder="First name (optional)" aria-label="Child's first name"></div>
@@ -647,19 +1059,24 @@
         <div class="seg" id="setAge">${["4-6", "7-9", "10-12"].map(k => `<button data-v="${k}" aria-pressed="${S.age === k}">${k}</button>`).join("")}</div>
         <p class="small muted" style="margin:14px 0 6px">Pip's talking speed</p>
         <div class="seg" id="setRate">${[[.8, "Slow"], [1, "Normal"], [1.15, "Fast"]].map(([v, l]) => `<button data-v="${v}" aria-pressed="${S.rate === v}">${l}</button>`).join("")}</div>
+        <p class="small muted" style="margin:14px 0 6px">Pip's voice</p>
+        <div class="seg" id="setVoice">${[["natural", "Natural (online)"], ["device", "This device"]].map(([v, l]) => `<button data-v="${v}" aria-pressed="${(S.voice || "natural") === v}">${l}</button>`).join("")}</div>
         <div class="row" style="margin-top:18px"><button class="btn small" id="saveSet">Save</button><button class="btn small ghost" id="resetAll">Reset all progress</button></div></div>
 
       <div class="card"><h3>How Pip listens and scores</h3>
         <p><b>Clear words</b> compares what the browser's speech recognition heard with the sentence. Recognition often mishears children and non-native accents, so a missed word is shown as “not caught”, never as wrong.</p>
         <p><b>Sparkle</b> measures how much your child's voice moves up and down (pitch range, in semitones) and whether it rises or falls at the end, as English questions and statements usually do. In <b>Voice Actor</b> it measures how well they act the feeling, for example flat on purpose for the robot.</p>
         <p><b>Loud &amp; proud</b> is an approximate loudness level. Microphones differ, so treat it as a rough guide.</p>
+        <p><b>When Pip stops listening:</b> Pip stops by itself when your child has finished, after a short silence (longer for younger children) or sooner once every word of the sentence has been heard. The red button stops it at any time.</p>
+        <p><b>Read Aloud</b> follows the text while your child reads and then shows: which words were caught, words read correctly per minute, pauses compared with the full stops and commas in the text, flat stretches where the voice hardly moves, and whether the voice fades towards the end. Unread parts are not counted as mistakes. These are practice indicators, not reading-age norms.</p>
         <p class="small muted">The measurements are taken on this device and turned into scores with simple teaching rules, not clinical norms. Pip is a practice buddy, not a speech or language assessment. If you are worried about your child's speech or language development, talk to a speech and language professional.</p></div>
 
       <div class="card"><h3>Privacy</h3><ul class="plain">
         <li>Pip Talk does not record, save or upload your child's voice. Pitch and loudness are measured live in this browser.</li>
         <li>To turn speech into words, the browser's own speech recognition is used. In Chrome and Edge this sends the audio to the browser maker's online service (Google or Microsoft). Safari may use Apple's service or the device.</li>
         <li>For AI feedback and chat, only text is sent through our server to an external AI service (DeepRelay): the sentence, the words that were heard, the voice measurements as numbers, and the age band. Your child's name is never sent.</li>
-        <li>Progress, stars and the name stay in this browser on this device. Clearing browser data erases them.</li></ul></div>
+        <li>Pip's natural voice: the text Pip is about to say (never your child's voice) is sent to our server, which turns it into speech with Cloudflare Workers AI. Choose "This device" above to keep Pip's speech on the device.</li>
+        <li>Progress, stars, the name and any texts you add to Read Aloud stay in this browser on this device. Clearing browser data erases them.</li></ul></div>
 
       <div class="card"><h3>Getting the most out of Pip</h3><ul class="plain">
         <li>Use Chrome or Edge on a computer or Android, or Safari on an iPhone or iPad. Allow the microphone when asked.</li>
@@ -668,10 +1085,12 @@
         <li>Try <b>Voice Actor</b> together: talking like a robot, then like an excited child, makes the difference in intonation easy to hear.</li>
         <li>The AI chat has child-safety rules, but no AI is perfect. Stay close while your child chats.</li></ul></div>
       </section>`;
-    let age = S.age, rate = S.rate;
+    let age = S.age, rate = S.rate, voice = S.voice || "natural";
     $$("#setAge button").forEach(b => b.onclick = () => { age = b.dataset.v; $$("#setAge button").forEach(x => x.setAttribute("aria-pressed", x === b)); });
-    $$("#setRate button").forEach(b => b.onclick = () => { rate = +b.dataset.v; $$("#setRate button").forEach(x => x.setAttribute("aria-pressed", x === b)); say("Hello! I'm Pip!", { rate: 1 }); S.rate = rate; });
-    $("#saveSet").onclick = () => { S.name = $("#setName").value.replace(/[^\p{L}\p{M} '-]/gu, "").trim().slice(0, 20); S.age = age; S.rate = rate; save(); toast("Saved! ✅"); };
+    $$("#setRate button").forEach(b => b.onclick = () => { rate = +b.dataset.v; $$("#setRate button").forEach(x => x.setAttribute("aria-pressed", x === b)); S.rate = rate; say("Hello! I'm Pip!"); });
+    $$("#setVoice button").forEach(b => b.onclick = () => { voice = b.dataset.v; S.voice = voice; $$("#setVoice button").forEach(x => x.setAttribute("aria-pressed", x === b)); say("Hi! I'm Pip! Let's read a story together!"); });
+    $("#voiceTest").onclick = () => say("Hi! I'm Pip! Is this question going up? Yes, it is!");
+    $("#saveSet").onclick = () => { S.name = $("#setName").value.replace(/[^\p{L}\p{M} '-]/gu, "").trim().slice(0, 20); S.age = age; S.rate = rate; S.voice = voice; save(); toast("Saved! ✅"); };
     $("#resetAll").onclick = () => { if (confirm("Erase all stars, stickers and progress on this device?")) { S = fresh(); save(); GU_OK = false; go("home"); } };
     $("#micTest").onclick = async () => {
       const out = $("#micTestOut"); if (ACTIVE) return;

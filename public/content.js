@@ -98,9 +98,23 @@
       3: ["What job would you love to do one day, and why?", "If you could invent something, what would it be?", "Which country would you like to visit?"] } }
   ];
 
+  // Read Aloud passages (original texts). Questions and dialogue are included on purpose to practise intonation.
+  const P = (id, title, emoji, lv, text) => ({ id, title, emoji, lv, text });
+  const passages = [
+    P("r1", "My Red Ball", "🔴", 1, "I have a red ball. I kick the ball. It goes up, up, up! Where is my ball? It is in the tree! My dad gets it down. Thank you, Dad!"),
+    P("r2", "The Little Cat", "🐱", 1, "Look at the little cat. She is grey and soft. She likes milk. She likes to sleep in the sun. Is she happy? Yes, she is! Purr, purr, purr."),
+    P("r3", "At the Beach", "🏖️", 1, "We go to the beach. The sea is blue. I make a big sandcastle. A small crab says hello! I run into the water. Splash! It is cold! I love the beach."),
+    P("r4", "The Lost Kite", "🪁", 2, "On a windy Saturday, Nam and his sister flew a yellow kite in the park. It danced high above the trees. Suddenly, the string slipped out of Nam's hand! The kite flew away over the pond. “Oh no!” cried Nam. They ran and ran until they found it on a fence. A kind old man helped them get it down. “Hold on tight next time,” he said with a smile. Nam laughed. “I will!”"),
+    P("r5", "Mia's Garden", "🌻", 2, "Mia planted three tiny seeds in a pot. Every morning, she gave them a little water. For six days, nothing happened. “Are they sleeping?” she asked her mum. On the seventh day, Mia saw something green. A small shoot was pushing up through the soil! Soon there were leaves, and then a tall stem. By summer, a huge sunflower was smiling at her window. “Good morning, sunflower!” Mia said."),
+    P("r6", "The Rainy Day", "🌧️", 2, "Tom looked out of the window. Rain was falling everywhere. “Can we go outside?” he asked. “Not today,” said Grandpa. “But we can build a fort!” They used chairs, pillows and a big blanket. Inside the fort, they read stories with a torch. They listened to the rain tapping on the roof. “What a great day,” said Tom. “Can it rain again tomorrow?”"),
+    P("r7", "The Secret Map", "🗺️", 3, "While cleaning the attic, Linh found an old wooden box. Inside was a folded map, yellow with age. A red cross was drawn next to a crooked tree, and underneath someone had written: “Look where the shadows meet at noon.” Linh's heart was racing. Could it really be treasure? She showed it to her brother, who rolled his eyes. “It's probably a joke,” he said. But at exactly twelve o'clock, the two of them stood in the garden. The shadow of the old tree and the shadow of the gate touched in one spot. They dug carefully. Their spade hit something metal. It was a small tin full of letters, written by their great-grandmother when she was eleven."),
+    P("r8", "When the Lights Went Out", "🕯️", 3, "It was a stormy evening when the lights suddenly went out. The whole street became dark and silent. At first, everyone in the family was grumpy. Dad couldn't finish his work, and Mai's favourite show had stopped. Then Mum lit some candles and placed them on the table. “Shall we tell stories?” she asked. Dad told a funny story about a goat that ate his homework. Mai invented a tale about a dragon who was afraid of the dark. Everybody laughed so much that nobody noticed when the lights came back on an hour later. “Can we turn them off again?” Mai asked."),
+    P("r9", "Robo the Helper", "🤖", 3, "Robo was a small kitchen robot with blue lights for eyes. He could wash plates, chop carrots and sing while he worked. One morning, he made a terrible mistake. He poured orange juice into the coffee machine! The kitchen filled with a strange, sweet smell. Robo's lights flashed red. “I am very sorry,” he beeped. The family looked at each other and then burst out laughing. “Everyone makes mistakes, Robo,” said the youngest girl. “Even robots.” From that day on, Robo always checked twice. And every Friday, the family asked him for his special orange coffee, just for fun.")
+  ];
+
   const stickers = ["🦄", "🐬", "🦖", "🚀", "🌈", "🍩", "🐼", "🦋", "🎈", "🏆", "🐙", "🍉", "🌟", "🦁", "🎨", "🐝", "🍭", "🛸", "🐢", "🌻", "🎸", "🦉", "🍕", "👑"];
 
-  const api = { missions, feelings, chatTopics, stickers, STARS_PER_STICKER: 5 };
+  const api = { missions, feelings, chatTopics, passages, stickers, STARS_PER_STICKER: 5 };
   root.PipContent = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
